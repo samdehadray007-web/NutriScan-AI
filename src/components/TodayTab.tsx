@@ -32,6 +32,7 @@ import {
   formatWorkoutSummary,
   healthConnectAdapter,
 } from '../services/engine/activity';
+import type { StepCounterStatus } from '../hooks/useStepCounter';
 import {
   addDays,
   formatFriendlyDate,
@@ -55,6 +56,10 @@ interface TodayTabProps {
   onUpdateLog: (entry: FoodLogEntry) => void;
   onDeleteLog: (id: string) => void;
   onSaveSteps: (entry: DailyStepsEntry) => void;
+  stepCounterStatus: StepCounterStatus;
+  stepCounterError: string | null;
+  onEnableStepCounter: () => Promise<void>;
+  onRefreshStepCounter: () => Promise<void>;
   onUpdateHydration: (patch: Partial<DailyHydrationEntry>) => void;
   onSaveWorkout: (workout: WorkoutEntry) => void;
   onDeleteWorkout: (id: string) => void;
@@ -82,6 +87,10 @@ export const TodayTab: React.FC<TodayTabProps> = ({
   onUpdateLog,
   onDeleteLog,
   onSaveSteps,
+  stepCounterStatus,
+  stepCounterError,
+  onEnableStepCounter,
+  onRefreshStepCounter,
   onUpdateHydration,
   onSaveWorkout,
   onDeleteWorkout,
@@ -118,15 +127,31 @@ export const TodayTab: React.FC<TodayTabProps> = ({
     ? profile.targets.calories + totalExerciseBurn
     : profile.targets.calories;
 
+  const isToday = selectedDate === toDateKey(new Date());
+
   const handleSyncSteps = async () => {
     setSyncingSteps(true);
     try {
-      const synced = await healthConnectAdapter.syncDailySteps(selectedDate, profile.currentWeightKg);
-      onSaveSteps({ ...synced, userId: profile.id });
+      if (isToday && stepCounterStatus === 'active') {
+        await onRefreshStepCounter();
+      } else if (isToday && (stepCounterStatus === 'permission_needed' || stepCounterStatus === 'denied' || stepCounterStatus === 'error')) {
+        await onEnableStepCounter();
+      } else {
+        const synced = await healthConnectAdapter.syncDailySteps(selectedDate, profile.currentWeightKg);
+        onSaveSteps({ ...synced, userId: profile.id });
+      }
     } finally {
       setSyncingSteps(false);
     }
   };
+
+  const stepsSourceLabel = (() => {
+    if (isToday && stepCounterStatus === 'active') return 'Live Sensor';
+    if (stepsEntry?.source === 'pedometer') return 'Auto Sensor';
+    if (stepsEntry?.source === 'demo_sync') return 'Demo Sync';
+    if (stepsEntry?.source === 'health_connect') return 'Health Connect';
+    return 'Manual';
+  })();
 
   const handleSaveManualSteps = (e: React.FormEvent) => {
     e.preventDefault();
@@ -170,8 +195,6 @@ export const TodayTab: React.FC<TodayTabProps> = ({
     });
     setEditingEntry(null);
   };
-
-  const isToday = selectedDate === toDateKey(new Date());
 
   return (
     <div className="space-y-4">
@@ -278,23 +301,47 @@ export const TodayTab: React.FC<TodayTabProps> = ({
               <div className="text-sm font-semibold text-zinc-100 tabular-nums">
                 {stepsCount.toLocaleString()} <span className="text-xs font-normal text-zinc-400">/ {stepsGoal.toLocaleString()} steps</span>
               </div>
-              <div className="text-[11px] text-zinc-400 tabular-nums">
-                ~{stepsBurnKcal} kcal burned · {stepsEntry?.source === 'demo_sync' ? 'Demo Sync' : stepsEntry?.source === 'health_connect' ? 'Health Connect' : 'Manual'}
+              <div className="text-[11px] text-zinc-400 tabular-nums flex items-center gap-1.5 flex-wrap">
+                <span>~{stepsBurnKcal} kcal burned · {stepsSourceLabel}</span>
+                {isToday && stepCounterStatus === 'active' && (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[10px] font-semibold">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                    Auto
+                  </span>
+                )}
               </div>
             </div>
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={handleSyncSteps}
-              disabled={syncingSteps}
-              title="Sync steps (Health Connect stub / demo)"
-              className="h-8 px-2.5 rounded-full bg-zinc-800/90 hover:bg-zinc-700 text-[11px] font-medium text-zinc-200 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3 h-3 ${syncingSteps ? 'animate-spin' : ''}`} />
-              Sync
-            </button>
+            {isToday && stepCounterStatus === 'permission_needed' ? (
+              <button
+                type="button"
+                onClick={handleSyncSteps}
+                disabled={syncingSteps}
+                className="h-8 px-2.5 rounded-full bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-[11px] font-semibold text-sky-200 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              >
+                <Footprints className="w-3 h-3" />
+                Enable Auto
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleSyncSteps}
+                disabled={syncingSteps}
+                title={
+                  isToday && stepCounterStatus === 'active'
+                    ? 'Refresh live step count'
+                    : isToday && stepCounterStatus === 'denied'
+                    ? 'Request activity recognition permission'
+                    : 'Sync steps (Health Connect stub / demo)'
+                }
+                className="h-8 px-2.5 rounded-full bg-zinc-800/90 hover:bg-zinc-700 text-[11px] font-medium text-zinc-200 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${syncingSteps ? 'animate-spin' : ''}`} />
+                {isToday && (stepCounterStatus === 'denied' || stepCounterStatus === 'error') ? 'Retry' : 'Sync'}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -307,6 +354,12 @@ export const TodayTab: React.FC<TodayTabProps> = ({
             </button>
           </div>
         </div>
+
+        {isToday && (stepCounterStatus === 'denied' || stepCounterStatus === 'error') && (
+          <p className="text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/25 rounded-xl px-2.5 py-1.5">
+            {stepCounterError || 'Auto step counting unavailable — tap Retry or log steps manually with Edit.'}
+          </p>
+        )}
 
         <div className="h-1.5 rounded-full bg-zinc-800 overflow-hidden">
           <div

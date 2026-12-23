@@ -218,7 +218,7 @@ export interface DailyStepsEntry {
   steps: number;
   goalSteps: number;
   caloriesBurned: number;
-  source: 'manual' | 'demo_sync' | 'health_connect';
+  source: 'manual' | 'pedometer' | 'demo_sync' | 'health_connect';
   updatedAt: string;
 }
 

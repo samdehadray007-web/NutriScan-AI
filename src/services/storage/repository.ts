@@ -24,6 +24,7 @@ const KEYS = {
   steps: 'nutriscan_steps_v1',
   workouts: 'nutriscan_workouts_v1',
   hydration: 'nutriscan_hydration_v1',
+  pedometerBaseline: 'nutriscan_pedometer_baseline_v1',
   offCache: 'nutriscan_off_cache_v1',
   usdaCache: 'nutriscan_usda_cache_v1',
 };
@@ -205,6 +206,12 @@ export const nutritionRepo = {
     localStorage.removeItem(KEYS.hydration);
     localStorage.removeItem(KEYS.offCache);
     localStorage.removeItem(KEYS.usdaCache);
+    localStorage.removeItem(KEYS.pedometerBaseline);
+    try {
+      await Preferences.remove({ key: KEYS.pedometerBaseline });
+    } catch {
+      // Ignore if running without native preferences
+    }
 
     const freshProfile: UserProfile = {
       ...DEFAULT_PROFILE,

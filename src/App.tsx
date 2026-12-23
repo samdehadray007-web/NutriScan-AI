@@ -19,6 +19,8 @@ import {
   nutritionRepo,
 } from './services/storage/repository';
 import { triggerHaptic } from './services/camera/cameraService';
+import { calculateStepCalories } from './services/engine/activity';
+import { useStepCounter } from './hooks/useStepCounter';
 import { generateId, toDateKey } from './utils/nutritionMath';
 import { BottomNav, AppTab } from './components/BottomNav';
 import { OnboardingFlow } from './components/OnboardingFlow';
@@ -220,11 +222,58 @@ export default function App() {
     triggerHaptic('medium', settings.hapticsEnabled);
   };
 
+  const todayKey = toDateKey(new Date());
+  const todayStepsCount = steps.find((s) => s.date === todayKey)?.steps ?? 0;
+
+  const profileRef = useRef(profile);
+  profileRef.current = profile;
+
+  const handlePedometerUpdate = useCallback((count: number, date: string) => {
+    const activeProfile = profileRef.current;
+    const caloriesBurned = calculateStepCalories(count, activeProfile.currentWeightKg);
+    const now = new Date().toISOString();
+
+    setSteps((prev) => {
+      const idx = prev.findIndex((s) => s.date === date);
+      const nextEntry: DailyStepsEntry =
+        idx >= 0
+          ? {
+              ...prev[idx],
+              steps: count,
+              caloriesBurned,
+              source: 'pedometer',
+              updatedAt: now,
+            }
+          : {
+              id: generateId('stp'),
+              userId: activeProfile.id,
+              date,
+              steps: count,
+              goalSteps: 10000,
+              caloriesBurned,
+              source: 'pedometer',
+              updatedAt: now,
+            };
+      const next = idx >= 0 ? prev.map((s, i) => (i === idx ? nextEntry : s)) : [...prev, nextEntry];
+      nutritionRepo.saveSteps(next);
+      return next;
+    });
+  }, []);
+
+  const stepCounter = useStepCounter({
+    enabled: hydrated && profile.onboardingCompleted && !forceOnboarding,
+    initialTodaySteps: todayStepsCount,
+    onStepsUpdate: handlePedometerUpdate,
+  });
+
   const handleSaveSteps = (entry: DailyStepsEntry) => {
     const idx = steps.findIndex((s) => s.date === entry.date);
     const next =
       idx >= 0 ? steps.map((s, i) => (i === idx ? entry : s)) : [...steps, entry];
     persistSteps(next);
+    if (entry.source === 'manual') {
+      stepCounter.setManualBaseline(entry.date, entry.steps);
+    }
     triggerHaptic('success', settings.hapticsEnabled);
   };
 
@@ -260,6 +309,7 @@ export default function App() {
   };
 
   const handleFreshStart = async (keepApiKeys: boolean) => {
+    await stepCounter.resetDailyState();
     const nextSettings = await nutritionRepo.clearAll(keepApiKeys);
     setSettings(nextSettings);
     setProfile({ ...DEFAULT_PROFILE, onboardingCompleted: false });
@@ -335,6 +385,10 @@ export default function App() {
                   onUpdateLog={handleUpdateLog}
                   onDeleteLog={handleDeleteLog}
                   onSaveSteps={handleSaveSteps}
+                  stepCounterStatus={stepCounter.status}
+                  stepCounterError={stepCounter.error}
+                  onEnableStepCounter={stepCounter.enableTracking}
+                  onRefreshStepCounter={stepCounter.refresh}
                   onUpdateHydration={handleUpdateHydration}
                   onSaveWorkout={handleSaveWorkout}
                   onDeleteWorkout={handleDeleteWorkout}
