@@ -27,6 +27,7 @@ const KEYS = {
   pedometerBaseline: 'nutriscan_pedometer_baseline_v1',
   offCache: 'nutriscan_off_cache_v1',
   usdaCache: 'nutriscan_usda_cache_v1',
+  aiEstimateCache: 'nutriscan_ai_estimate_cache_v1',
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -206,6 +207,7 @@ export const nutritionRepo = {
     localStorage.removeItem(KEYS.hydration);
     localStorage.removeItem(KEYS.offCache);
     localStorage.removeItem(KEYS.usdaCache);
+    localStorage.removeItem(KEYS.aiEstimateCache);
     localStorage.removeItem(KEYS.pedometerBaseline);
     try {
       await Preferences.remove({ key: KEYS.pedometerBaseline });

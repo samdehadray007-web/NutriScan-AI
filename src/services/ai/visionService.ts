@@ -146,7 +146,7 @@ const LABEL_RESPONSE_SCHEMA = {
   ],
 };
 
-function getModelFallbackChain(preferred: string): string[] {
+export function getModelFallbackChain(preferred: string): string[] {
   const list = [
     preferred || 'gemini-helium',
     'gemini-3.5-flash-lite',
@@ -155,7 +155,7 @@ function getModelFallbackChain(preferred: string): string[] {
   return [...new Set(list.filter(Boolean))];
 }
 
-function extractGenerateContentText(json: any): string {
+export function extractGenerateContentText(json: any): string {
   const candidates = Array.isArray(json?.candidates) ? json.candidates : [];
   for (const cand of candidates) {
     const parts = Array.isArray(cand?.content?.parts) ? cand.content.parts : [];
@@ -172,7 +172,7 @@ function extractGenerateContentText(json: any): string {
   throw new Error('Gemini returned an empty response. Please retry with a clearer photo.');
 }
 
-function cleanJsonFence(raw: string): string {
+export function cleanJsonFence(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.startsWith('```')) {
     return trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
@@ -579,7 +579,8 @@ const TEXT_ESTIMATE_SCHEMA = {
 export async function estimateFoodFromText(
   settings: AppSettings,
   typedQuery: string,
-  hintedGrams?: number | null
+  hintedGrams?: number | null,
+  signal?: AbortSignal
 ): Promise<TextFoodEstimate> {
   const apiKey = resolveGeminiApiKey(settings);
   if (!apiKey) {
@@ -597,8 +598,15 @@ Use realistic commercial values for Indian brands (Britannia, Modern, Amul, Reli
   for (const model of models) {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 18_000);
+      const onCallerAbort = () => controller.abort();
+      signal?.addEventListener('abort', onCallerAbort, { once: true });
+
       try {
         const res = await fetch(endpoint, {
           method: 'POST',
@@ -653,6 +661,9 @@ Use realistic commercial values for Indian brands (Britannia, Modern, Amul, Reli
           },
         };
       } catch (err) {
+        if (signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
         if (err instanceof Error && err.message.includes('Invalid Gemini')) throw err;
         lastError = err instanceof Error ? err.message : 'Network error';
         if (attempt === 0) {
@@ -662,6 +673,7 @@ Use realistic commercial values for Indian brands (Britannia, Modern, Amul, Reli
         break;
       } finally {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onCallerAbort);
       }
     }
   }

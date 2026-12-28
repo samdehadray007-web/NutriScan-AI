@@ -38,6 +38,7 @@ import {
   triggerHaptic,
 } from '../services/camera/cameraService';
 import { RangeSlider } from './RangeSlider';
+import { ExactGramsInput } from './ExactGramsInput';
 import { NonEdibleReportView } from './NonEdibleReportView';
 import { generateId, scaleNutrition, sumNutrition } from '../utils/nutritionMath';
 
@@ -143,6 +144,8 @@ export const ScanTab: React.FC<ScanTabProps> = ({
   const [result, setResult] = useState<ScanResult | null>(null);
   const [selectedMeal, setSelectedMeal] = useState<MealType>('lunch');
   const [labelServingGrams, setLabelServingGrams] = useState(100);
+  const [labelGramsInvalid, setLabelGramsInvalid] = useState(false);
+  const [invalidPhotoItemIds, setInvalidPhotoItemIds] = useState<Record<string, boolean>>({});
   const [loggedToast, setLoggedToast] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -281,7 +284,17 @@ export const ScanTab: React.FC<ScanTabProps> = ({
     });
   };
 
+  const hasInvalidPhotoGrams = Object.values(invalidPhotoItemIds).some(Boolean);
+
+  const setPhotoItemInvalid = (id: string, invalid: boolean) => {
+    setInvalidPhotoItemIds((prev) => {
+      if (Boolean(prev[id]) === invalid) return prev;
+      return { ...prev, [id]: invalid };
+    });
+  };
+
   const logPhotoResult = (photo: PhotoScanResult) => {
+    if (hasInvalidPhotoGrams) return;
     const entries: FoodLogEntry[] = photo.items.map((it) => ({
       id: generateId('log'),
       userId: profile.id,
@@ -289,10 +302,10 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       timestamp: new Date().toISOString(),
       meal: selectedMeal,
       name: it.name,
-      grams: it.adjustedGrams,
+      grams: Math.max(it.isAddedOil ? 0 : 1, Math.round(it.adjustedGrams)),
       baseGrams: it.estimatedGrams,
       per100g: it.per100g,
-      computed: scaleNutrition(it.per100g, it.adjustedGrams),
+      computed: scaleNutrition(it.per100g, Math.max(it.isAddedOil ? 0 : 1, Math.round(it.adjustedGrams))),
       source: it.source,
       sourceId: it.sourceId,
       cookingMethod: it.cookingMethod,
@@ -300,11 +313,13 @@ export const ScanTab: React.FC<ScanTabProps> = ({
     onLogEntries(entries);
     triggerHaptic('success', settings.hapticsEnabled);
     setLoggedToast(`Logged ${entries.length} item${entries.length > 1 ? 's' : ''} to ${selectedMeal}.`);
+    setInvalidPhotoItemIds({});
     setResult(null);
   };
 
   const logLabelResult = (label: LabelScanResult) => {
-    if (!label.isEdible) return;
+    if (!label.isEdible || labelGramsInvalid) return;
+    const safeGrams = Math.max(1, Math.min(5000, Math.round(labelServingGrams) || 1));
     onLogEntries([
       {
         id: generateId('log'),
@@ -313,16 +328,17 @@ export const ScanTab: React.FC<ScanTabProps> = ({
         timestamp: new Date().toISOString(),
         meal: selectedMeal,
         name: label.brand ? `${label.brand} ${label.productName}` : label.productName,
-        grams: labelServingGrams,
+        grams: safeGrams,
         baseGrams: label.servingGrams || 100,
         per100g: label.per100g,
-        computed: scaleNutrition(label.per100g, labelServingGrams),
+        computed: scaleNutrition(label.per100g, safeGrams),
         source: label.source,
         sourceId: label.barcode,
       },
     ]);
     triggerHaptic('success', settings.hapticsEnabled);
-    setLoggedToast(`Logged ${label.productName} (${labelServingGrams}g) to ${selectedMeal}.`);
+    setLoggedToast(`Logged ${label.productName} (${safeGrams}g) to ${selectedMeal}.`);
+    setLabelGramsInvalid(false);
     setResult(null);
   };
 
@@ -666,6 +682,14 @@ export const ScanTab: React.FC<ScanTabProps> = ({
                       unit="g"
                       onChange={(g) => updateItemGrams(it.id, g)}
                     />
+                    <ExactGramsInput
+                      value={it.adjustedGrams}
+                      min={it.isAddedOil ? 0 : 1}
+                      max={5000}
+                      ariaLabel={`Exact grams for ${it.name}`}
+                      onChange={(g) => updateItemGrams(it.id, g)}
+                      onInvalidChange={(inv) => setPhotoItemInvalid(it.id, inv)}
+                    />
                   </div>
                 );
               })}
@@ -724,8 +748,9 @@ export const ScanTab: React.FC<ScanTabProps> = ({
               </div>
               <button
                 type="button"
+                disabled={hasInvalidPhotoGrams}
                 onClick={() => logPhotoResult(result)}
-                className="w-full h-12 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-sm cursor-pointer"
+                className="w-full h-12 rounded-2xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-950 font-bold text-sm cursor-pointer"
               >
                 Log Food ({photoTotals.calories} kcal)
               </button>
@@ -883,6 +908,16 @@ export const ScanTab: React.FC<ScanTabProps> = ({
                       unit="g"
                       onChange={setLabelServingGrams}
                     />
+                    <ExactGramsInput
+                      value={labelServingGrams}
+                      min={1}
+                      max={5000}
+                      label="Exact serving:"
+                      ariaLabel="Exact serving size in grams"
+                      onChange={setLabelServingGrams}
+                      onInvalidChange={setLabelGramsInvalid}
+                      onEnter={() => logLabelResult(result)}
+                    />
                     <div className="grid grid-cols-4 gap-1.5 text-center">
                       <div className="p-2 rounded-xl bg-zinc-900">
                         <div className="text-sm font-bold tabular-nums">{scaled.calories}</div>
@@ -919,8 +954,9 @@ export const ScanTab: React.FC<ScanTabProps> = ({
                     </div>
                     <button
                       type="button"
+                      disabled={labelGramsInvalid || labelServingGrams <= 0}
                       onClick={() => logLabelResult(result)}
-                      className="w-full h-12 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-sm cursor-pointer"
+                      className="w-full h-12 rounded-2xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-950 font-bold text-sm cursor-pointer"
                     >
                       Log {labelServingGrams}g ({scaled.calories} kcal)
                     </button>

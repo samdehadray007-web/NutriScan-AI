@@ -24,6 +24,7 @@ import { CalorieRing } from './CalorieRing';
 import { BrandLogo } from './BrandLogo';
 import { NativeDialog } from './NativeDialog';
 import { RangeSlider } from './RangeSlider';
+import { ExactGramsInput } from './ExactGramsInput';
 import { WorkoutDialog } from './WorkoutDialog';
 import { NutritionDetailsPanel } from './NutritionDetailsPanel';
 import { QuickAddDialog } from './QuickAddDialog';
@@ -99,6 +100,7 @@ export const TodayTab: React.FC<TodayTabProps> = ({
   const [quickAddMeal, setQuickAddMeal] = useState<MealType | null>(null);
   const [editingEntry, setEditingEntry] = useState<FoodLogEntry | null>(null);
   const [editGrams, setEditGrams] = useState(100);
+  const [editGramsInvalid, setEditGramsInvalid] = useState(false);
   const [workoutModalOpen, setWorkoutModalOpen] = useState(false);
   const [editingWorkout, setEditingWorkout] = useState<WorkoutEntry | null>(null);
   const [stepsEditOpen, setStepsEditOpen] = useState(false);
@@ -184,14 +186,16 @@ export const TodayTab: React.FC<TodayTabProps> = ({
   const openEdit = (entry: FoodLogEntry) => {
     setEditingEntry(entry);
     setEditGrams(entry.grams);
+    setEditGramsInvalid(false);
   };
 
   const saveEdit = () => {
-    if (!editingEntry) return;
+    if (!editingEntry || editGramsInvalid) return;
+    const safeGrams = Math.max(1, Math.min(5000, Math.round(editGrams) || 1));
     onUpdateLog({
       ...editingEntry,
-      grams: editGrams,
-      computed: scaleNutrition(editingEntry.per100g, editGrams),
+      grams: safeGrams,
+      computed: scaleNutrition(editingEntry.per100g, safeGrams),
     });
     setEditingEntry(null);
   };
@@ -558,15 +562,25 @@ export const TodayTab: React.FC<TodayTabProps> = ({
               <div className="text-[11px] text-zinc-400">
                 Source: <span className="text-emerald-400 font-medium">{editingEntry.source}</span>
               </div>
-              <RangeSlider
-                label="Adjust Portion"
-                value={editGrams}
-                min={5}
-                max={Math.max(400, editingEntry.baseGrams * 3)}
-                step={5}
-                unit="g"
-                onChange={setEditGrams}
-              />
+              <div className="space-y-2">
+                <RangeSlider
+                  label="Adjust Portion"
+                  value={editGrams}
+                  min={5}
+                  max={Math.max(400, editingEntry.baseGrams * 3)}
+                  step={5}
+                  unit="g"
+                  onChange={setEditGrams}
+                />
+                <ExactGramsInput
+                  value={editGrams}
+                  min={1}
+                  max={5000}
+                  onChange={setEditGrams}
+                  onInvalidChange={setEditGramsInvalid}
+                  onEnter={saveEdit}
+                />
+              </div>
               <div className="grid grid-cols-4 gap-2 text-center">
                 <div className="p-2.5 rounded-xl bg-zinc-900">
                   <div className="text-base font-bold tabular-nums">{live.calories}</div>
@@ -598,8 +612,9 @@ export const TodayTab: React.FC<TodayTabProps> = ({
                 </button>
                 <button
                   type="button"
+                  disabled={editGramsInvalid || editGrams <= 0}
                   onClick={saveEdit}
-                  className="flex-1 h-11 rounded-xl bg-emerald-500 text-zinc-950 font-semibold text-sm cursor-pointer"
+                  className="flex-1 h-11 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-950 font-semibold text-sm cursor-pointer"
                 >
                   Update ({editGrams}g)
                 </button>

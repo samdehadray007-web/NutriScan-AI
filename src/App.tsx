@@ -412,6 +412,7 @@ export default function App() {
                 <Suspense fallback={<TabFallback />}>
                   <CoachTab
                     profile={profile}
+                    settings={settings}
                     logs={logs}
                     selectedDate={selectedDate}
                     onLogEntries={handleAddMultipleLogs}

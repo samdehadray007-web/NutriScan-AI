@@ -1,12 +1,14 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   Database,
   Loader2,
+  Plus,
+  RefreshCw,
   Search,
-  Sparkles,
   ShoppingBag,
-  ArrowLeft,
+  Sparkles,
 } from 'lucide-react';
 import {
   AppSettings,
@@ -21,7 +23,11 @@ import {
   OffSearchMatch,
   searchProductsOpenFoodFacts,
 } from '../services/nutrition/openFoodFacts';
-import { estimateFoodFromText } from '../services/ai/visionService';
+import {
+  TextFoodEstimate,
+  estimateFoodFromText,
+  resolveGeminiApiKey,
+} from '../services/ai/visionService';
 import { parseFoodQuery } from '../utils/quantityParser';
 import {
   EMPTY_MICROS,
@@ -30,6 +36,7 @@ import {
 } from '../utils/nutritionMath';
 import { NativeDialog } from './NativeDialog';
 import { RangeSlider } from './RangeSlider';
+import { ExactGramsInput } from './ExactGramsInput';
 
 interface QuickAddDialogProps {
   meal: MealType | null;
@@ -51,6 +58,64 @@ interface PendingSelection {
   note?: string;
 }
 
+interface CachedAiEstimate {
+  estimate: TextFoodEstimate;
+  savedAt: number;
+}
+
+const AI_CACHE_KEY = 'nutriscan_ai_estimate_cache_v1';
+const AI_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const AI_CACHE_MAX_ENTRIES = 40;
+
+// In-memory mirror so backspacing/retyping in the same session hits instantly
+const aiMemoryCache = new Map<string, CachedAiEstimate>();
+
+function hydrateMemoryCache(): void {
+  if (aiMemoryCache.size > 0) return;
+  try {
+    const raw = localStorage.getItem(AI_CACHE_KEY);
+    if (!raw) return;
+    const obj = JSON.parse(raw) as Record<string, CachedAiEstimate>;
+    const now = Date.now();
+    for (const [k, v] of Object.entries(obj)) {
+      if (v && v.estimate && now - v.savedAt < AI_CACHE_TTL_MS) {
+        aiMemoryCache.set(k, v);
+      }
+    }
+  } catch {
+    // Ignore corrupted cache
+  }
+}
+
+function getCachedEstimate(normalizedKey: string): TextFoodEstimate | null {
+  hydrateMemoryCache();
+  const hit = aiMemoryCache.get(normalizedKey);
+  if (!hit) return null;
+  if (Date.now() - hit.savedAt > AI_CACHE_TTL_MS) {
+    aiMemoryCache.delete(normalizedKey);
+    return null;
+  }
+  return hit.estimate;
+}
+
+function saveCachedEstimate(normalizedKey: string, estimate: TextFoodEstimate): void {
+  hydrateMemoryCache();
+  aiMemoryCache.set(normalizedKey, { estimate, savedAt: Date.now() });
+  if (aiMemoryCache.size > AI_CACHE_MAX_ENTRIES) {
+    const oldestKey = aiMemoryCache.keys().next().value;
+    if (oldestKey) aiMemoryCache.delete(oldestKey);
+  }
+  try {
+    const obj: Record<string, CachedAiEstimate> = {};
+    aiMemoryCache.forEach((v, k) => {
+      obj[k] = v;
+    });
+    localStorage.setItem(AI_CACHE_KEY, JSON.stringify(obj));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export const QuickAddDialog: React.FC<QuickAddDialogProps> = ({
   meal,
   mealLabel,
@@ -65,9 +130,19 @@ export const QuickAddDialog: React.FC<QuickAddDialogProps> = ({
   const [offResults, setOffResults] = useState<OffSearchMatch[]>([]);
   const [usdaResults, setUsdaResults] = useState<UsdaFoodMatch[]>([]);
   const [liveLoading, setLiveLoading] = useState(false);
+
+  // Inline auto-estimated Gemini state
+  const [aiEstimate, setAiEstimate] = useState<TextFoodEstimate | null>(null);
+  const [aiFromCache, setAiFromCache] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+
   const [pending, setPending] = useState<PendingSelection | null>(null);
+  const [gramsInvalid, setGramsInvalid] = useState(false);
+
+  // Request-ID + AbortController guard so slow older requests never overwrite newer typing
+  const aiReqIdRef = useRef(0);
+  const aiAbortRef = useRef<AbortController | null>(null);
 
   // Manual tab state
   const [manualName, setManualName] = useState('');
@@ -76,25 +151,52 @@ export const QuickAddDialog: React.FC<QuickAddDialogProps> = ({
   const [manualC, setManualC] = useState('25');
   const [manualF, setManualF] = useState('8');
 
+  const hasGeminiKey = Boolean(resolveGeminiApiKey(settings));
   const parsed = useMemo(() => parseFoodQuery(rawQuery), [rawQuery]);
+  const normalizedFoodKey = parsed.foodQuery.trim().toLowerCase();
+
   const localResults = useMemo(
     () => searchLocalFoods(parsed.foodQuery).slice(0, 10),
     [parsed.foodQuery]
   );
 
+  // Exact local match (ignoring parenthetical qualifiers like "(Raw, Skinless)")
+  const hasExactLocalMatch = useMemo(() => {
+    if (!normalizedFoodKey) return false;
+    return localResults.some((f) => {
+      const full = f.name.toLowerCase();
+      const base = full.split(' (')[0].trim();
+      return full === normalizedFoodKey || base === normalizedFoodKey;
+    });
+  }, [localResults, normalizedFoodKey]);
+
+  const cancelInFlightAi = useCallback(() => {
+    aiReqIdRef.current += 1;
+    aiAbortRef.current?.abort();
+    aiAbortRef.current = null;
+  }, []);
+
   // Reset modal state on close/open
   useEffect(() => {
     if (!meal) {
+      cancelInFlightAi();
       setRawQuery('');
       setOffResults([]);
       setUsdaResults([]);
-      setPending(null);
+      setAiEstimate(null);
+      setAiFromCache(false);
+      setAiLoading(false);
       setAiError(null);
+      setPending(null);
+      setGramsInvalid(false);
       setTab('search');
     }
-  }, [meal]);
+  }, [meal, cancelInFlightAi]);
 
-  // Debounced (300ms) live fallback search: Open Food Facts + USDA FoodData Central
+  // Cancel any in-flight request on unmount
+  useEffect(() => cancelInFlightAi, [cancelInFlightAi]);
+
+  // Debounced (300ms) live catalog search: Open Food Facts + USDA FoodData Central
   useEffect(() => {
     const q = parsed.foodQuery.trim();
     if (!meal || tab !== 'search' || q.length < 3) {
@@ -127,30 +229,155 @@ export const QuickAddDialog: React.FC<QuickAddDialogProps> = ({
     };
   }, [parsed.foodQuery, meal, tab, settings.usdaApiKey]);
 
-  const handleAskGemini = async () => {
-    const text = rawQuery.trim();
-    if (!text) return;
-    setAiLoading(true);
-    setAiError(null);
-    try {
-      const est = await estimateFoodFromText(settings, text, parsed.detectedGrams);
-      setPending({
-        name: est.brand ? `${est.brand} ${est.name}` : est.name,
-        grams: est.defaultGrams,
-        baseGrams: est.defaultGrams,
-        per100g: est.per100g,
-        source: 'AI Estimate (Fallback)',
-        note: `Estimated via ${est.modelUsed} · ${est.servingNote}`,
-      });
-    } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'Could not estimate food with Gemini.');
-    } finally {
+  const runGeminiEstimate = useCallback(
+    async (queryForAi: string, cacheKey: string, hintedGrams: number | null | undefined, forceRefresh = false) => {
+      if (!forceRefresh) {
+        const cached = getCachedEstimate(cacheKey);
+        if (cached) {
+          cancelInFlightAi();
+          setAiEstimate(cached);
+          setAiFromCache(true);
+          setAiLoading(false);
+          setAiError(null);
+          return;
+        }
+      }
+
+      if (!resolveGeminiApiKey(settings)) {
+        setAiLoading(false);
+        if (forceRefresh) {
+          setAiError('No Gemini API key configured. Paste your key in Settings or .env.local.');
+        }
+        return;
+      }
+
+      cancelInFlightAi();
+      const myReqId = aiReqIdRef.current;
+      const controller = new AbortController();
+      aiAbortRef.current = controller;
+
+      setAiLoading(true);
+      setAiError(null);
+      if (forceRefresh) {
+        setAiFromCache(false);
+      }
+
+      try {
+        const est = await estimateFoodFromText(
+          settings,
+          queryForAi,
+          hintedGrams,
+          controller.signal
+        );
+        if (aiReqIdRef.current !== myReqId) return;
+        saveCachedEstimate(cacheKey, est);
+        setAiEstimate(est);
+        setAiFromCache(false);
+        setAiError(null);
+      } catch (err) {
+        if (controller.signal.aborted || aiReqIdRef.current !== myReqId) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setAiError(err instanceof Error ? err.message : 'Could not estimate food with Gemini.');
+      } finally {
+        if (aiReqIdRef.current === myReqId) {
+          setAiLoading(false);
+        }
+      }
+    },
+    [settings, cancelInFlightAi]
+  );
+
+  // Automatic debounced (700ms) Gemini calorie & macro estimate when not an exact local match
+  useEffect(() => {
+    if (!meal || tab !== 'search' || normalizedFoodKey.length < 3) {
+      cancelInFlightAi();
+      setAiEstimate(null);
+      setAiFromCache(false);
       setAiLoading(false);
+      setAiError(null);
+      return;
     }
+
+    // Check cache immediately so backspacing/retyping displays instantaneously
+    const cached = getCachedEstimate(normalizedFoodKey);
+    if (cached) {
+      cancelInFlightAi();
+      setAiEstimate(cached);
+      setAiFromCache(true);
+      setAiLoading(false);
+      setAiError(null);
+      return;
+    }
+
+    // Skip automatic API call if we already have an exact local catalog match
+    if (hasExactLocalMatch || !hasGeminiKey) {
+      cancelInFlightAi();
+      setAiEstimate(null);
+      setAiFromCache(false);
+      setAiLoading(false);
+      setAiError(null);
+      return;
+    }
+
+    // Clear stale estimate from a previous query while waiting for debounce
+    setAiEstimate(null);
+    setAiFromCache(false);
+    setAiError(null);
+
+    const timer = setTimeout(() => {
+      void runGeminiEstimate(rawQuery.trim(), normalizedFoodKey, parsed.detectedGrams, false);
+    }, 700);
+
+    return () => {
+      clearTimeout(timer);
+      cancelInFlightAi();
+    };
+  }, [
+    meal,
+    tab,
+    normalizedFoodKey,
+    rawQuery,
+    parsed.detectedGrams,
+    hasExactLocalMatch,
+    hasGeminiKey,
+    runGeminiEstimate,
+    cancelInFlightAi,
+  ]);
+
+  const handleOpenPendingFromEstimate = (est: TextFoodEstimate) => {
+    const g = parsed.detectedGrams || est.defaultGrams;
+    setPending({
+      name: est.brand ? `${est.brand} ${est.name}` : est.name,
+      grams: g,
+      baseGrams: est.defaultGrams,
+      per100g: est.per100g,
+      source: 'AI Estimate (Fallback)',
+      note: `Estimated via ${est.modelUsed} · ${est.servingNote}`,
+    });
+  };
+
+  const handleQuickLogEstimate = (est: TextFoodEstimate) => {
+    if (!meal) return;
+    const g = Math.max(1, Math.round(parsed.detectedGrams || est.defaultGrams || 100));
+    onAddLog({
+      id: generateId('log'),
+      userId,
+      date: selectedDate,
+      timestamp: new Date().toISOString(),
+      meal,
+      name: est.brand ? `${est.brand} ${est.name}` : est.name,
+      grams: g,
+      baseGrams: est.defaultGrams,
+      per100g: est.per100g,
+      computed: scaleNutrition(est.per100g, g),
+      source: 'AI Estimate (Fallback)',
+    });
+    onClose();
   };
 
   const commitPending = () => {
-    if (!meal || !pending) return;
+    if (!meal || !pending || gramsInvalid) return;
+    const safeGrams = Math.max(1, Math.min(5000, Math.round(pending.grams) || 1));
     onAddLog({
       id: generateId('log'),
       userId,
@@ -158,10 +385,10 @@ export const QuickAddDialog: React.FC<QuickAddDialogProps> = ({
       timestamp: new Date().toISOString(),
       meal,
       name: pending.name,
-      grams: pending.grams,
+      grams: safeGrams,
       baseGrams: pending.baseGrams,
       per100g: pending.per100g,
-      computed: scaleNutrition(pending.per100g, pending.grams),
+      computed: scaleNutrition(pending.per100g, safeGrams),
       source: pending.source,
       sourceId: pending.sourceId,
     });
@@ -195,6 +422,8 @@ export const QuickAddDialog: React.FC<QuickAddDialogProps> = ({
     onClose();
   };
 
+  const showInlineAiSection = normalizedFoodKey.length >= 3;
+
   return (
     <NativeDialog open={meal !== null} onClose={onClose} title={`Add to ${mealLabel}`}>
       {/* PORTION CONFIRMATION VIEW (after selecting local, OFF, USDA, or Gemini estimate) */}
@@ -205,7 +434,10 @@ export const QuickAddDialog: React.FC<QuickAddDialogProps> = ({
           <div className="space-y-4">
             <button
               type="button"
-              onClick={() => setPending(null)}
+              onClick={() => {
+                setPending(null);
+                setGramsInvalid(false);
+              }}
               className="inline-flex items-center gap-1 text-xs font-medium text-zinc-400 hover:text-zinc-100 cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
@@ -239,19 +471,14 @@ export const QuickAddDialog: React.FC<QuickAddDialogProps> = ({
                 unit="g"
                 onChange={(g) => setPending({ ...pending, grams: g })}
               />
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] text-zinc-400">Exact grams:</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={5000}
-                  value={pending.grams}
-                  onChange={(e) =>
-                    setPending({ ...pending, grams: Math.max(1, Number(e.target.value) || 1) })
-                  }
-                  className="w-24 h-9 px-3 rounded-xl bg-zinc-900 border border-zinc-800 text-xs font-bold tabular-nums text-right focus:border-emerald-500 focus:outline-none"
-                />
-              </div>
+              <ExactGramsInput
+                value={pending.grams}
+                min={1}
+                max={5000}
+                onChange={(g) => setPending({ ...pending, grams: g })}
+                onInvalidChange={setGramsInvalid}
+                onEnter={commitPending}
+              />
             </div>
 
             <div className="grid grid-cols-4 gap-2 text-center">
@@ -275,8 +502,9 @@ export const QuickAddDialog: React.FC<QuickAddDialogProps> = ({
 
             <button
               type="button"
+              disabled={gramsInvalid || pending.grams <= 0}
               onClick={commitPending}
-              className="w-full h-11 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-sm cursor-pointer"
+              className="w-full h-11 rounded-2xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-950 font-bold text-sm cursor-pointer"
             >
               Log {pending.grams}g ({live.calories} kcal)
             </button>
@@ -320,7 +548,7 @@ export const QuickAddDialog: React.FC<QuickAddDialogProps> = ({
                   placeholder='e.g. "chicken curry cut 450g" or "britannia bread 2 slices"'
                   className="w-full h-11 pl-9 pr-9 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500 focus:outline-none"
                 />
-                {liveLoading && (
+                {(liveLoading || aiLoading) && (
                   <Loader2 className="w-3.5 h-3.5 text-emerald-400 animate-spin absolute right-3 top-1/2 -translate-y-1/2" />
                 )}
               </div>
@@ -332,15 +560,105 @@ export const QuickAddDialog: React.FC<QuickAddDialogProps> = ({
                 </div>
               )}
 
-              {aiError && (
-                <div className="flex items-start gap-2 p-2.5 rounded-xl bg-rose-500/12 border border-rose-500/35 text-[11px] text-rose-200">
-                  <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
-                  <span>{aiError}</span>
-                </div>
-              )}
-
               <div className="space-y-3 max-h-[48dvh] overflow-y-auto pr-0.5">
-                {/* 1. Local Verified Foods */}
+                {/* 1. Inline Auto-Estimated Gemini Result (or Loading Skeleton / Re-estimate) */}
+                {showInlineAiSection && (aiLoading || aiEstimate || aiError) && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] uppercase tracking-wider font-semibold text-cyan-300 flex items-center gap-1">
+                        <Sparkles className="w-3 h-3" />
+                        {aiLoading
+                          ? 'Estimating with Gemini...'
+                          : aiEstimate
+                            ? `AI Estimate · ${aiEstimate.modelUsed}${aiFromCache ? ' (cached)' : ''}`
+                            : 'Gemini Estimate'}
+                      </span>
+                      {!aiLoading && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void runGeminiEstimate(
+                              rawQuery.trim(),
+                              normalizedFoodKey,
+                              parsed.detectedGrams,
+                              true
+                            )
+                          }
+                          className="inline-flex items-center gap-1 text-[10px] font-semibold text-cyan-300 hover:text-cyan-200 cursor-pointer"
+                        >
+                          <RefreshCw className="w-2.5 h-2.5" />
+                          Re-estimate
+                        </button>
+                      )}
+                    </div>
+
+                    {aiLoading && (
+                      <div className="p-3 rounded-2xl bg-gradient-to-r from-emerald-500/10 to-cyan-500/10 border border-cyan-500/30 space-y-2 animate-pulse">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="h-3.5 w-40 rounded bg-zinc-800" />
+                          <div className="h-3.5 w-14 rounded bg-zinc-800" />
+                        </div>
+                        <div className="h-2.5 w-28 rounded bg-zinc-800/80" />
+                      </div>
+                    )}
+
+                    {!aiLoading && aiError && (
+                      <div className="flex items-start gap-2 p-2.5 rounded-xl bg-rose-500/12 border border-rose-500/35 text-[11px] text-rose-200">
+                        <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                        <span>{aiError}</span>
+                      </div>
+                    )}
+
+                    {!aiLoading && aiEstimate && (() => {
+                      const g = parsed.detectedGrams || aiEstimate.defaultGrams;
+                      const scaled = scaleNutrition(aiEstimate.per100g, g);
+                      const label = aiEstimate.brand
+                        ? `${aiEstimate.brand} — ${aiEstimate.name}`
+                        : aiEstimate.name;
+                      return (
+                        <div className="p-3 rounded-2xl bg-gradient-to-r from-emerald-500/12 to-cyan-500/12 border border-cyan-500/35 space-y-2">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenPendingFromEstimate(aiEstimate)}
+                            className="w-full text-left flex items-start justify-between gap-2 cursor-pointer"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-zinc-50 truncate">{label}</div>
+                              <div className="text-[10px] text-zinc-300 tabular-nums mt-0.5">
+                                {g}g · <span className="text-sky-300">{scaled.protein}P</span> ·{' '}
+                                <span className="text-amber-300">{scaled.carbs}C</span> ·{' '}
+                                <span className="text-purple-300">{scaled.fat}F</span>
+                              </div>
+                            </div>
+                            <span className="text-xs font-bold tabular-nums text-cyan-200 shrink-0">
+                              {scaled.calories} kcal
+                            </span>
+                          </button>
+
+                          <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenPendingFromEstimate(aiEstimate)}
+                              className="text-[11px] font-medium text-zinc-300 hover:text-zinc-50 cursor-pointer"
+                            >
+                              Adjust grams ({g}g)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleQuickLogEstimate(aiEstimate)}
+                              className="h-7 px-3 rounded-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3" />
+                              Log
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
+
+                {/* 2. Local Verified Foods (Instant) */}
                 {localResults.length > 0 && (
                   <div className="space-y-1.5">
                     <div className="text-[10px] uppercase tracking-wider font-semibold text-zinc-500">
@@ -380,7 +698,7 @@ export const QuickAddDialog: React.FC<QuickAddDialogProps> = ({
                   </div>
                 )}
 
-                {/* 2. Open Food Facts Live Branded Search */}
+                {/* 3. Open Food Facts Live Branded Search */}
                 {offResults.length > 0 && (
                   <div className="space-y-1.5">
                     <div className="text-[10px] uppercase tracking-wider font-semibold text-sky-400 flex items-center gap-1">
@@ -422,7 +740,7 @@ export const QuickAddDialog: React.FC<QuickAddDialogProps> = ({
                   </div>
                 )}
 
-                {/* 3. USDA FoodData Central Live Search */}
+                {/* 4. USDA FoodData Central Live Search */}
                 {usdaResults.length > 0 && (
                   <div className="space-y-1.5">
                     <div className="text-[10px] uppercase tracking-wider font-semibold text-emerald-400 flex items-center gap-1">
@@ -463,23 +781,27 @@ export const QuickAddDialog: React.FC<QuickAddDialogProps> = ({
                   </div>
                 )}
 
-                {/* 4. AI Smart Log Button (Always visible when user typed a food!) */}
-                {rawQuery.trim().length >= 2 && (
+                {/* 5. Manual Gemini Override (shown when exact local match skipped auto-call or no API key) */}
+                {rawQuery.trim().length >= 2 && !aiLoading && !aiEstimate && (
                   <button
                     type="button"
-                    disabled={aiLoading}
-                    onClick={handleAskGemini}
-                    className="w-full p-3 rounded-2xl bg-gradient-to-r from-emerald-500/18 to-cyan-500/18 border border-emerald-500/40 hover:border-emerald-400 text-left flex items-center justify-between gap-2 cursor-pointer disabled:opacity-60"
+                    onClick={() =>
+                      void runGeminiEstimate(
+                        rawQuery.trim(),
+                        normalizedFoodKey || rawQuery.trim().toLowerCase(),
+                        parsed.detectedGrams,
+                        true
+                      )
+                    }
+                    className="w-full p-3 rounded-2xl bg-gradient-to-r from-emerald-500/18 to-cyan-500/18 border border-emerald-500/40 hover:border-emerald-400 text-left flex items-center justify-between gap-2 cursor-pointer"
                   >
                     <div className="flex items-center gap-2 min-w-0">
-                      {aiLoading ? (
-                        <Loader2 className="w-4 h-4 text-emerald-400 animate-spin shrink-0" />
-                      ) : (
-                        <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />
-                      )}
+                      <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />
                       <div className="min-w-0">
                         <div className="text-xs font-bold text-emerald-200">
-                          {aiLoading ? 'Estimating with Gemini...' : 'Ask Gemini to Estimate & Log'}
+                          {hasExactLocalMatch
+                            ? 'Ask Gemini for a Custom / Brand Estimate'
+                            : 'Ask Gemini to Estimate & Log'}
                         </div>
                         <div className="text-[10px] text-zinc-300 truncate">
                           “{rawQuery.trim()}”

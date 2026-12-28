@@ -80,6 +80,21 @@ export function isFoodAllowed(food: LocalFoodItem, profile: UserProfile): boolea
   return true;
 }
 
+/**
+ * Checks arbitrary AI-generated suggestion text against the user's dislike list
+ * (with synonym expansion) so disliked ingredients never slip through.
+ */
+export function isTextAllowedByDislikes(text: string, dislikes: string[]): boolean {
+  const haystack = text.toLowerCase();
+  for (const rawDislike of dislikes) {
+    const terms = expandsTerm(rawDislike);
+    if (terms.some((term) => term.length >= 2 && haystack.includes(term))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function findLikedMatch(food: LocalFoodItem, likes: string[]): string | undefined {
   const haystack = [food.name.toLowerCase(), ...food.keywords.map((k) => k.toLowerCase())].join(' ');
   for (const like of likes) {
